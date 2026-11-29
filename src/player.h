@@ -46,8 +46,7 @@ bool cardOk();
 const char *sdModeString();
 
 // Configures the ES8311 and enables the amplifier, without touching I2S or
-// the SD card. Called by begin(), but exposed separately so the tone test can
-// run before the audio library installs its own I2S driver.
+// the SD card.
 bool initCodec();
 
 // --- browsing -------------------------------------------------------------
@@ -106,8 +105,8 @@ bool pickupArt(uint32_t &lastSeenGeneration, std::vector<uint8_t> &out);
 // --- card access for other subsystems -------------------------------------
 // The decoder reads the card from the audio task, so anything else touching
 // SD_MMC has to serialize against it or the reads interleave and corrupt each
-// other. Take this around every SD_MMC call made from another task (squirt's
-// file writes are the only current user). Recursive, like the internal uses.
+// other. Take this around every SD_MMC call made from another task.
+// Recursive, like the internal uses.
 // Returns false if the lock could not be taken within timeoutMs -- callers
 // must handle that rather than proceeding, since it means the audio task is
 // busy or wedged, and must not call unlockCard() in that case.

@@ -199,8 +199,8 @@ void publishTitle(const std::string &title, const std::string &artist) {
 
 // Kept separate from publishTitle() because the title is published optimistically
 // at the top of startPath(), before the file is known to open -- the path is only
-// published once it actually did, so nothing (squirt especially) can pick up a
-// path that isn't really playing.
+// published once it actually did, so no consumer can pick up a path that
+// isn't really playing.
 void publishPath(const std::string &path) {
     if (!gStateLock) return;
     xSemaphoreTake(gStateLock, portMAX_DELAY);

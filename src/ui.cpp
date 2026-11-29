@@ -1,6 +1,5 @@
 #include "ui.h"
 #include "player.h"
-#include "squirt.h"
 #include <vector>
 #include <string>
 
@@ -40,21 +39,6 @@ lv_obj_t *lblOutput   = nullptr;   // "SPK" / "HP" -- which DAC is unmuted
 lv_obj_t *artIcon     = nullptr;   // placeholder, shown when the track has no art
 lv_obj_t *artImg      = nullptr;   // decoded album art, shown in its place when there is one
 
-lv_obj_t *scrSquirt    = nullptr;
-lv_obj_t *listPeers    = nullptr;
-lv_obj_t *swSquirtOn   = nullptr;
-lv_obj_t *lblSquirtMsg = nullptr;
-lv_obj_t *barSquirt    = nullptr;
-lv_obj_t *lblSquirtHint = nullptr;
-
-// The two prompts a transfer can't proceed without. Kept as pointers so they
-// can also be torn down from the other side -- a peer walking out of range
-// has to take its own dialog off this screen.
-lv_obj_t *mbVerify = nullptr;
-lv_obj_t *mbOffer  = nullptr;
-
-std::vector<squirt::Peer> curPeers;
-
 std::string        curDir = "/";
 std::vector<Track> curEntries;
 bool               draggingProgress = false;
@@ -78,7 +62,6 @@ void formatTime(uint32_t seconds, char *out, size_t len) {
 }
 
 void refreshBrowser();
-void onSquirtOpen(lv_event_t *);   // defined with the rest of the squirt screen, below
 
 // --- small helpers --------------------------------------------------------
 
@@ -272,15 +255,6 @@ void buildNowPlaying() {
     lv_label_set_text(backIcon, LV_SYMBOL_LEFT);
     lv_obj_center(backIcon);
 
-    lv_obj_t *btnSquirt = lv_btn_create(top);
-    lv_obj_set_size(btnSquirt, 34, 28);
-    lv_obj_align(btnSquirt, LV_ALIGN_LEFT_MID, 40, 0);
-    lv_obj_set_style_pad_all(btnSquirt, 0, 0);
-    lv_obj_add_event_cb(btnSquirt, onSquirtOpen, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t *squirtIcon = lv_label_create(btnSquirt);
-    lv_label_set_text(squirtIcon, LV_SYMBOL_UPLOAD);
-    lv_obj_center(squirtIcon);
-
     lv_obj_t *btnOutput = lv_btn_create(top);
     lv_obj_set_size(btnOutput, 40, 28);
     lv_obj_align(btnOutput, LV_ALIGN_LEFT_MID, 80, 0);
@@ -383,204 +357,6 @@ void buildNowPlaying() {
     lv_obj_add_event_cb(sldVolume, onVolumeChanged, LV_EVENT_VALUE_CHANGED, nullptr);
 }
 
-// --- squirt ---------------------------------------------------------------
-
-void onSquirtBack(lv_event_t *) {
-    lv_scr_load_anim(scrPlaying, LV_SCR_LOAD_ANIM_MOVE_RIGHT, 200, 0, false);
-}
-
-void onSquirtOpen(lv_event_t *) {
-    // The radio comes up with the screen and goes back down when it closes:
-    // there is no reason to be discoverable while nobody is looking at this.
-    squirt::setEnabled(true);
-    lv_scr_load_anim(scrSquirt, LV_SCR_LOAD_ANIM_MOVE_LEFT, 200, 0, false);
-}
-
-void onSquirtRadioToggled(lv_event_t *e) {
-    squirt::setEnabled(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
-}
-
-void onPeerClicked(lv_event_t *e) {
-    size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
-    if (idx >= curPeers.size()) return;
-
-    PlayerState s = player::snapshot();
-    if (s.path.empty()) {
-        lv_label_set_text(lblSquirtMsg, "Play something first");
-        return;
-    }
-    if (!squirt::sendTo(curPeers[idx].mac, s.path)) {
-        lv_label_set_text(lblSquirtMsg, "Busy - try again");
-        return;
-    }
-    lv_label_set_text(lblSquirtMsg, "Connecting...");
-}
-
-void onVerifyDeleted(lv_event_t *) { mbVerify = nullptr; }
-void onOfferDeleted(lv_event_t *)  { mbOffer  = nullptr; }
-
-// Both of these delete the dialog from inside that dialog's own event
-// callback, so they have to use the async close -- the plain one frees the
-// object LVGL is still dispatching an event on.
-void onVerifyAnswered(lv_event_t *e) {
-    lv_obj_t *mb = lv_event_get_current_target(e);
-    squirt::confirmCode(lv_msgbox_get_active_btn(mb) == 0);
-    // Forget it now, not when the async delete lands -- otherwise updateSquirt()
-    // can see a live pointer to an object already queued for deletion and close
-    // it a second time.
-    mbVerify = nullptr;
-    lv_msgbox_close_async(mb);
-}
-
-void onOfferAnswered(lv_event_t *e) {
-    lv_obj_t *mb = lv_event_get_current_target(e);
-    squirt::respondToOffer(lv_msgbox_get_active_btn(mb) == 0);
-    mbOffer = nullptr;   // same reason as above
-    lv_msgbox_close_async(mb);
-}
-
-void refreshPeerList() {
-    curPeers = squirt::peers();
-    lv_obj_clean(listPeers);
-    if (curPeers.empty()) {
-        lv_obj_t *btn = lv_list_add_btn(listPeers, nullptr, "Looking for devices...");
-        lv_obj_clear_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-        return;
-    }
-    for (size_t i = 0; i < curPeers.size(); i++) {
-        lv_obj_t *btn = lv_list_add_btn(listPeers, LV_SYMBOL_UPLOAD, curPeers[i].name);
-        lv_obj_add_event_cb(btn, onPeerClicked, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
-    }
-}
-
-// Drives everything the transfer needs from the user. Called from tick(), so
-// it runs whatever screen is showing -- an incoming squirt raises its own
-// dialog on the top layer rather than waiting for the user to go looking.
-void updateSquirt() {
-    static uint32_t lastPeerRefresh = 0;
-    static char     lastCode[7]     = {0};
-
-    squirt::Status st = squirt::status();
-
-    if (st.state == squirt::State::Verifying) {
-        char code[7];
-        if (squirt::verificationCode(code) && strcmp(code, lastCode) != 0) {
-            strcpy(lastCode, code);
-            if (mbVerify) lv_msgbox_close(mbVerify);
-
-            static const char *btns[] = {"Match", "No", ""};
-            char body[128];
-            snprintf(body, sizeof(body),
-                     "%s should be showing\nthe same six digits:\n\n        %s\n\nDo they match?",
-                     st.peerName[0] ? st.peerName : "The other device", code);
-            mbVerify = lv_msgbox_create(nullptr, "Check the code", body, btns, false);
-            lv_obj_center(mbVerify);
-            lv_obj_add_event_cb(mbVerify, onVerifyAnswered, LV_EVENT_VALUE_CHANGED, nullptr);
-            lv_obj_add_event_cb(mbVerify, onVerifyDeleted, LV_EVENT_DELETE, nullptr);
-        }
-    } else {
-        lastCode[0] = '\0';
-        // The state moved on without this user answering -- the peer cancelled,
-        // or it timed out. Take the stale dialog away rather than leaving a
-        // prompt on screen that no longer does anything.
-        if (mbVerify) lv_msgbox_close(mbVerify);
-    }
-
-    if (st.state == squirt::State::Deciding) {
-        squirt::Offer offer;
-        if (!mbOffer && squirt::pendingOffer(offer)) {
-            static const char *btns[] = {"Accept", "Decline", ""};
-            char body[160];
-            snprintf(body, sizeof(body), "%s wants to send:\n\n%s\n%u KB",
-                     offer.from[0] ? offer.from : "A nearby device",
-                     offer.filename, (unsigned)(offer.bytes / 1024));
-            mbOffer = lv_msgbox_create(nullptr, "Incoming track", body, btns, false);
-            lv_obj_center(mbOffer);
-            lv_obj_add_event_cb(mbOffer, onOfferAnswered, LV_EVENT_VALUE_CHANGED, nullptr);
-            lv_obj_add_event_cb(mbOffer, onOfferDeleted, LV_EVENT_DELETE, nullptr);
-        }
-    } else if (mbOffer) {
-        lv_msgbox_close(mbOffer);
-    }
-
-    if (lv_scr_act() != scrSquirt) return;
-
-    if (lv_obj_has_state(swSquirtOn, LV_STATE_CHECKED) != squirt::enabled()) {
-        if (squirt::enabled()) lv_obj_add_state(swSquirtOn, LV_STATE_CHECKED);
-        else                   lv_obj_clear_state(swSquirtOn, LV_STATE_CHECKED);
-    }
-
-    uint32_t now = millis();
-    if (now - lastPeerRefresh > 1000) {
-        lastPeerRefresh = now;
-        if (squirt::enabled()) refreshPeerList();
-        else { lv_obj_clean(listPeers); curPeers.clear(); }
-    }
-
-    bool moving = st.state == squirt::State::Sending || st.state == squirt::State::Receiving;
-    if (moving && st.total) {
-        lv_obj_clear_flag(barSquirt, LV_OBJ_FLAG_HIDDEN);
-        lv_bar_set_value(barSquirt, (int32_t)((uint64_t)st.transferred * 100 / st.total), LV_ANIM_OFF);
-    } else {
-        lv_obj_add_flag(barSquirt, LV_OBJ_FLAG_HIDDEN);
-    }
-
-    if (st.message[0]) lv_label_set_text(lblSquirtMsg, st.message);
-    else if (st.state == squirt::State::Idle) lv_label_set_text(lblSquirtMsg, "Ready");
-}
-
-void buildSquirt() {
-    scrSquirt = lv_obj_create(nullptr);
-    lv_obj_set_flex_flow(scrSquirt, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(scrSquirt, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_all(scrSquirt, 8, 0);
-    lv_obj_set_style_pad_row(scrSquirt, 6, 0);
-    lv_obj_clear_flag(scrSquirt, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_t *top = makeRow(scrSquirt, 30);
-
-    lv_obj_t *btnBack = lv_btn_create(top);
-    lv_obj_set_size(btnBack, 34, 28);
-    lv_obj_align(btnBack, LV_ALIGN_LEFT_MID, 0, 0);
-    lv_obj_set_style_pad_all(btnBack, 0, 0);
-    lv_obj_add_event_cb(btnBack, onSquirtBack, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t *backIcon = lv_label_create(btnBack);
-    lv_label_set_text(backIcon, LV_SYMBOL_LEFT);
-    lv_obj_center(backIcon);
-
-    lv_obj_t *title = lv_label_create(top);
-    lv_label_set_text(title, "Squirt");
-    lv_obj_align(title, LV_ALIGN_CENTER, 0, 0);
-
-    swSquirtOn = lv_switch_create(top);
-    lv_obj_set_size(swSquirtOn, 40, 22);
-    lv_obj_align(swSquirtOn, LV_ALIGN_RIGHT_MID, 0, 0);
-    lv_obj_add_event_cb(swSquirtOn, onSquirtRadioToggled, LV_EVENT_VALUE_CHANGED, nullptr);
-
-    lblSquirtHint = lv_label_create(scrSquirt);
-    lv_label_set_long_mode(lblSquirtHint, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(lblSquirtHint, LV_PCT(100));
-    lv_obj_set_style_text_align(lblSquirtHint, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_opa(lblSquirtHint, LV_OPA_60, 0);
-    lv_label_set_text(lblSquirtHint, "Tap a device to send the playing track.");
-
-    listPeers = lv_list_create(scrSquirt);
-    lv_obj_set_width(listPeers, LV_PCT(100));
-    lv_obj_set_flex_grow(listPeers, 1);
-
-    barSquirt = lv_bar_create(scrSquirt);
-    lv_obj_set_size(barSquirt, LV_PCT(100), 6);
-    lv_bar_set_range(barSquirt, 0, 100);
-    lv_obj_add_flag(barSquirt, LV_OBJ_FLAG_HIDDEN);
-
-    lblSquirtMsg = lv_label_create(scrSquirt);
-    lv_label_set_long_mode(lblSquirtMsg, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(lblSquirtMsg, LV_PCT(100));
-    lv_obj_set_style_text_align(lblSquirtMsg, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(lblSquirtMsg, "Off");
-}
-
 } // namespace
 
 namespace ui {
@@ -588,7 +364,6 @@ namespace ui {
 void begin() {
     buildBrowser();
     buildNowPlaying();
-    buildSquirt();
     refreshBrowser();
     lv_scr_load(scrBrowser);
 }
@@ -690,12 +465,6 @@ bool scaleArtToPanel(lv_img_dsc_t *raw, const lv_img_header_t &header) {
         Serial.println("[art] UI: lv_img_decoder_open failed");
         return false;
     }
-    if (d.img_data) {
-        Serial.println("[art] UI: decoder gave a full buffer -- letting LVGL zoom it");
-        lv_img_decoder_close(&d);
-        return false;
-    }
-
     // Fit the longest edge to the panel, preserving aspect ratio.
     uint16_t   longest = header.w > header.h ? header.w : header.h;
     lv_coord_t outW    = (lv_coord_t)(((uint32_t)header.w * kArtPanelSize) / longest);
@@ -719,7 +488,7 @@ bool scaleArtToPanel(lv_img_dsc_t *raw, const lv_img_header_t &header) {
         const lv_color_t *srcPx = (const lv_color_t *)line.data();
         lv_color_t       *dstPx = (lv_color_t *)curArtScaled.data() + (size_t)oy * outW;
         for (lv_coord_t ox = 0; ox < outW; ox++) {
-            dstPx[ox] = srcPx[((uint32_t)ox * header.w) / outW];
+            dstPx[ox].full = (uint16_t)~srcPx[((uint32_t)ox * header.w) / outW].full;
         }
     }
     lv_img_decoder_close(&d);
@@ -850,10 +619,6 @@ void tick() {
     static uint32_t last = 0;
     if (millis() - last < 250) return;
     last = millis();
-
-    // Before the early-out below: a squirt can arrive while the user is on any
-    // screen, and its prompts are what stop a transfer happening unattended.
-    updateSquirt();
 
     // Only the now-playing screen needs refreshing.
     if (lv_scr_act() != scrPlaying) return;
